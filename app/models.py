@@ -112,6 +112,27 @@ class EventPage(BaseModel):
     offset: int
 
 
+class TenantLimitSet(BaseModel):
+    max_events: int = Field(
+        ...,
+        ge=1,
+        description="Positive upper bound on the number of audit events this tenant may store.",
+        examples=[1000],
+    )
+
+
+class TenantLimitView(BaseModel):
+    tenant_id: str
+    max_events: int | None = Field(
+        default=None, description="Configured cap; NULL means the tenant has no limit."
+    )
+    used: int = Field(..., description="Current number of stored events for this tenant.")
+    remaining: int | None = Field(
+        default=None, description="max_events - used; NULL when no limit is configured."
+    )
+    updated_at: datetime | None = None
+
+
 class ReconcileSummary(BaseModel):
     checked: int = 0
     succeeded: int = 0

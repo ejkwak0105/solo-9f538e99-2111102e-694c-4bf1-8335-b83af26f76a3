@@ -8,11 +8,11 @@ from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request, status
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
-from .db import Database
+from .db import Database, LimitBelowUsageError, QuotaExceededError
 from .indexer import ConflictError, Indexer, TaskNotFound, TaskRepository
 from .models import (
     EventCreate,
@@ -24,6 +24,8 @@ from .models import (
     IndexView,
     ReconcileSummary,
     TaskView,
+    TenantLimitSet,
+    TenantLimitView,
 )
 
 log = logging.getLogger("audit.api")
@@ -120,9 +122,15 @@ async def health(db: DBDep) -> HealthView:
     status_code=status.HTTP_201_CREATED,
     tags=["events"],
     summary="Append one audit event",
+    responses={409: {"description": "The tenant has reached its configured event limit."}},
 )
 async def create_event(event: EventCreate, db: DBDep) -> EventView:
-    row = await db.insert_event(event.tenant_id, event.event_type, event.occurred_at, event.payload)
+    try:
+        row = await db.insert_event(
+            event.tenant_id, event.event_type, event.occurred_at, event.payload
+        )
+    except QuotaExceededError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     return EventView(**row)
 
 
@@ -132,15 +140,26 @@ async def create_event(event: EventCreate, db: DBDep) -> EventView:
     status_code=status.HTTP_201_CREATED,
     tags=["events"],
     summary="Append a batch of audit events in one transaction",
+    responses={
+        409: {
+            "description": (
+                "A tenant in the batch would exceed its limit. The whole batch is rolled "
+                "back and no event is stored."
+            )
+        }
+    },
 )
 async def create_events(events: list[EventCreate], db: DBDep) -> list[EventView]:
     if not events:
         return []
     if len(events) > 1000:
         raise HTTPException(status_code=422, detail="at most 1000 events per batch")
-    inserted = await db.insert_events_batch(
-        [(e.tenant_id, e.event_type, e.occurred_at, e.payload) for e in events]
-    )
+    try:
+        inserted = await db.insert_events_batch(
+            [(e.tenant_id, e.event_type, e.occurred_at, e.payload) for e in events]
+        )
+    except QuotaExceededError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     return [EventView(**row) for row in inserted]
 
 
@@ -168,6 +187,72 @@ async def list_events(
         offset=offset,
     )
     return EventPage(items=[EventView(**r) for r in rows], limit=limit, offset=offset)
+
+
+# --------------------------------------------------------------------------- tenant limits
+
+
+@app.put(
+    "/tenant-limits/{tenant_id}",
+    response_model=TenantLimitView,
+    tags=["tenant-limits"],
+    summary="Set (or replace) the positive event-count limit for one tenant",
+    responses={
+        409: {"description": "Requested limit is below the tenant's current event count."},
+        422: {"description": "max_events is not a positive integer."},
+    },
+)
+async def put_tenant_limit(
+    tenant_id: Annotated[str, Path(min_length=1, max_length=200)],
+    payload: TenantLimitSet,
+    db: DBDep,
+) -> TenantLimitView:
+    try:
+        row = await db.set_tenant_limit(tenant_id, payload.max_events)
+    except LimitBelowUsageError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    return TenantLimitView(
+        tenant_id=row["tenant_id"],
+        max_events=row["max_events"],
+        used=row["used"],
+        remaining=row["max_events"] - row["used"],
+        updated_at=row["updated_at"],
+    )
+
+
+@app.get(
+    "/tenant-limits",
+    response_model=list[TenantLimitView],
+    tags=["tenant-limits"],
+    summary="List every configured tenant limit with its current usage",
+)
+async def list_tenant_limits(db: DBDep) -> list[TenantLimitView]:
+    return [TenantLimitView(**r) for r in await db.list_tenant_limits()]
+
+
+@app.get(
+    "/tenant-limits/{tenant_id}",
+    response_model=TenantLimitView,
+    tags=["tenant-limits"],
+    summary="Show one tenant's limit (null when unlimited) and current usage",
+)
+async def get_tenant_limit(
+    tenant_id: Annotated[str, Path(min_length=1, max_length=200)], db: DBDep
+) -> TenantLimitView:
+    return TenantLimitView(**(await db.get_tenant_limit(tenant_id)))
+
+
+@app.delete(
+    "/tenant-limits/{tenant_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    tags=["tenant-limits"],
+    summary="Remove a tenant's limit; its writes become unlimited again",
+)
+async def delete_tenant_limit(
+    tenant_id: Annotated[str, Path(min_length=1, max_length=200)], db: DBDep
+) -> Response:
+    await db.delete_tenant_limit(tenant_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 # --------------------------------------------------------------------------- index tasks

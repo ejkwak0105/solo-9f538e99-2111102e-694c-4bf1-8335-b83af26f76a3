@@ -14,6 +14,25 @@ from psycopg_pool import AsyncConnectionPool
 from .config import settings
 from .models import IndexView
 
+# First argument of the two-key pg_advisory_lock family used to serialise quota
+# checks/writes per tenant. The second key is hashtextextended(tenant_id, 0).
+QUOTA_LOCK_NAMESPACE = 8817234
+
+
+class QuotaExceededError(Exception):
+    """An insert would push a tenant past its configured event limit."""
+
+
+class LimitBelowUsageError(Exception):
+    """A limit cannot be lowered below the tenant's current event count."""
+
+
+def _quota_message(exc: psycopg.errors.CheckViolation) -> str:
+    # psycopg appends the PL/pgSQL "CONTEXT:" block on a new line; keep only the
+    # human-readable RAISE message for API responses.
+    text = str(exc).strip().splitlines()[0] if str(exc).strip() else "tenant event quota exceeded"
+    return text
+
 
 class Database:
     """Thin async wrapper around a psycopg connection pool."""
@@ -73,6 +92,124 @@ class Database:
                         sql.Identifier(column),
                     )
                 )
+            await self._ensure_quota_objects(conn)
+
+    async def _ensure_quota_objects(self, conn: psycopg.AsyncConnection) -> None:
+        """Create the per-tenant limit table and the triggers that enforce it.
+
+        Enforcement lives in the database rather than the API so that every write path
+        (single/batch endpoints and plain SQL) obeys the same rule. Both the insert
+        trigger and the limit-setting API take the same transaction-scoped advisory lock
+        per tenant, so a concurrent write and a quota adjustment cannot jointly overshoot.
+        """
+        limits_table = sql.SQL("{}.{}").format(
+            sql.Identifier(self.schema), sql.Identifier("tenant_event_limits")
+        )
+        await conn.execute(
+            sql.SQL(
+                """
+                CREATE TABLE IF NOT EXISTS {limits_table} (
+                    tenant_id TEXT PRIMARY KEY,
+                    max_events BIGINT NOT NULL CHECK (max_events > 0),
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+                """
+            ).format(limits_table=limits_table)
+        )
+
+        # Statement-level trigger: every INSERT (single row, multi-row VALUES, INSERT ...
+        # SELECT, COPY) is checked once. A failing RAISE rolls back the whole statement,
+        # and when it runs inside a transaction the whole transaction is undone, so a
+        # cross-tenant batch is rejected wholesale and rolled-back writes take no quota.
+        check_fn = sql.Identifier(self.schema, "audit_events_check_quota_fn")
+        await conn.execute(
+            sql.SQL(
+                """
+                CREATE OR REPLACE FUNCTION {check_fn}() RETURNS trigger
+                LANGUAGE plpgsql AS $$
+                DECLARE
+                    v_tenant  text;
+                    v_cap     bigint;
+                    v_count   bigint;
+                BEGIN
+                    FOR v_tenant IN
+                        SELECT DISTINCT tenant_id FROM new_rows ORDER BY 1
+                    LOOP
+                        -- One ordered lock class per tenant, shared with the
+                        -- limit-setting API, is enough to serialise writers against
+                        -- quota adjustments. Taking a row lock here as well would add a
+                        -- second lock class and could deadlock with that API path.
+                        PERFORM pg_advisory_xact_lock(
+                            {namespace},
+                            (hashtextextended(v_tenant, 0) % 2147483648)::int
+                        );
+                        SELECT max_events INTO v_cap
+                          FROM {limits_table}
+                         WHERE tenant_id = v_tenant;
+                        IF v_cap IS NOT NULL THEN
+                            SELECT count(*) INTO v_count
+                              FROM {events_table}
+                             WHERE tenant_id = v_tenant;
+                            IF v_count > v_cap THEN
+                                RAISE EXCEPTION
+                                    'tenant % event quota exceeded: % events, limit %',
+                                    v_tenant, v_count, v_cap
+                                    USING ERRCODE = 'check_violation';
+                            END IF;
+                        END IF;
+                    END LOOP;
+                    RETURN NULL;
+                END;
+                $$
+                """
+            ).format(
+                check_fn=check_fn,
+                namespace=sql.Literal(QUOTA_LOCK_NAMESPACE),
+                limits_table=limits_table,
+                events_table=self.qualified_table(),
+            )
+        )
+
+        # tenant_id is part of the quota key. Reparentation would let rows hop between
+        # tenants' buckets, so it is forbidden outright.
+        immutable_fn = sql.Identifier(self.schema, "audit_events_tenant_immutable_fn")
+        await conn.execute(
+            sql.SQL(
+                """
+                CREATE OR REPLACE FUNCTION {immutable_fn}() RETURNS trigger
+                LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF NEW.tenant_id IS DISTINCT FROM OLD.tenant_id THEN
+                        RAISE EXCEPTION
+                            'tenant_id of an audit event cannot be changed (event %)',
+                            OLD.id
+                            USING ERRCODE = 'check_violation';
+                    END IF;
+                    RETURN NEW;
+                END;
+                $$
+                """
+            ).format(immutable_fn=immutable_fn)
+        )
+
+        check_trigger = sql.Identifier(f"{self.table}_quota_check_trg")
+        await conn.execute(
+            sql.SQL(
+                "CREATE OR REPLACE TRIGGER {trigger} "
+                "AFTER INSERT ON {table} REFERENCING NEW TABLE AS new_rows "
+                "FOR EACH STATEMENT EXECUTE FUNCTION {fn}()"
+            ).format(trigger=check_trigger, table=self.qualified_table(), fn=check_fn)
+        )
+        immutable_trigger = sql.Identifier(f"{self.table}_tenant_immutable_trg")
+        await conn.execute(
+            sql.SQL(
+                "CREATE OR REPLACE TRIGGER {trigger} "
+                "BEFORE UPDATE ON {table} FOR EACH ROW EXECUTE FUNCTION {fn}()"
+            ).format(
+                trigger=immutable_trigger, table=self.qualified_table(), fn=immutable_fn
+            )
+        )
 
     async def health(self) -> str:
         async with self.pool.connection() as conn:
@@ -82,6 +219,26 @@ class Database:
 
     # ------------------------------------------------------------------ events
 
+    async def _lock_tenants(
+        self, conn: psycopg.AsyncConnection, tenant_ids: list[str]
+    ) -> None:
+        """Acquire the per-tenant quota advisory locks in one globally sorted order.
+
+        A multi-row batch is inserted as several statements; letting each statement's
+        trigger take its own tenant lock would let two cross-tenant transactions acquire
+        the same locks in opposite orders and deadlock. Taking every needed lock up
+        front, sorted, gives all transactions one common order. Re-acquisition inside the
+        trigger is a no-op because transaction advisory locks are re-entrant.
+        """
+        tenants = sorted(set(tenant_ids))
+        if not tenants:
+            return
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(%s, (hashtextextended(t, 0) %% 2147483648)::int) "
+            "FROM unnest(%s::text[]) AS t ORDER BY t",
+            (QUOTA_LOCK_NAMESPACE, tenants),
+        )
+
     async def insert_event(
         self,
         tenant_id: str,
@@ -89,42 +246,53 @@ class Database:
         occurred_at: datetime | None,
         payload: dict[str, Any],
     ) -> dict[str, Any]:
-        async with self.pool.connection() as conn:
-            cur = await conn.execute(
-                sql.SQL(
-                    """
-                    INSERT INTO {table} (tenant_id, event_type, occurred_at, payload)
-                    VALUES (%s, %s, COALESCE(%s::timestamptz, now()), %s::jsonb)
-                    RETURNING id, tenant_id, event_type, occurred_at, payload, created_at
-                    """
-                ).format(table=self.qualified_table()),
-                (tenant_id, event_type, occurred_at, json.dumps(payload)),
-            )
-            return await cur.fetchone()
+        try:
+            async with self.pool.connection() as conn:
+                async with conn.transaction():
+                    await self._lock_tenants(conn, [tenant_id])
+                    cur = await conn.execute(
+                        sql.SQL(
+                            """
+                            INSERT INTO {table} (tenant_id, event_type, occurred_at, payload)
+                            VALUES (%s, %s, COALESCE(%s::timestamptz, now()), %s::jsonb)
+                            RETURNING id, tenant_id, event_type, occurred_at, payload, created_at
+                            """
+                        ).format(table=self.qualified_table()),
+                        (tenant_id, event_type, occurred_at, json.dumps(payload)),
+                    )
+                    return await cur.fetchone()
+        except psycopg.errors.CheckViolation as exc:
+            raise QuotaExceededError(_quota_message(exc)) from exc
 
     async def insert_events_batch(
         self, rows: list[tuple[str, str, datetime | None, dict[str, Any]]]
     ) -> list[dict[str, Any]]:
-        async with self.pool.connection() as conn:
-            async with conn.transaction():
-                cur = conn.cursor()
-                await cur.executemany(
-                    sql.SQL(
-                        """
-                        INSERT INTO {table} (tenant_id, event_type, occurred_at, payload)
-                        VALUES (%s, %s, COALESCE(%s::timestamptz, now()), %s::jsonb)
-                        """
-                    ).format(table=self.qualified_table()),
-                    [(t, e, o, json.dumps(p)) for t, e, o, p in rows],
-                )
-                cur = await conn.execute(
-                    sql.SQL(
-                        "SELECT id, tenant_id, event_type, occurred_at, payload, created_at "
-                        "FROM {table} ORDER BY id DESC LIMIT %s"
-                    ).format(table=self.qualified_table()),
-                    (len(rows),),
-                )
-                found = await cur.fetchall()
+        try:
+            async with self.pool.connection() as conn:
+                async with conn.transaction():
+                    await self._lock_tenants(conn, [r[0] for r in rows])
+                    cur = conn.cursor()
+                    await cur.executemany(
+                        sql.SQL(
+                            """
+                            INSERT INTO {table} (tenant_id, event_type, occurred_at, payload)
+                            VALUES (%s, %s, COALESCE(%s::timestamptz, now()), %s::jsonb)
+                            """
+                        ).format(table=self.qualified_table()),
+                        [(t, e, o, json.dumps(p)) for t, e, o, p in rows],
+                    )
+                    cur = await conn.execute(
+                        sql.SQL(
+                            "SELECT id, tenant_id, event_type, occurred_at, payload, created_at "
+                            "FROM {table} ORDER BY id DESC LIMIT %s"
+                        ).format(table=self.qualified_table()),
+                        (len(rows),),
+                    )
+                    found = await cur.fetchall()
+        except psycopg.errors.CheckViolation as exc:
+            # The transaction context rolls back automatically, so none of the batch
+            # rows remain and no quota is consumed.
+            raise QuotaExceededError(_quota_message(exc)) from exc
         return list(reversed(found))
 
     async def query_events(
@@ -163,6 +331,121 @@ class Database:
         async with self.pool.connection() as conn:
             cur = await conn.execute(query, params)
             return await cur.fetchall()
+
+    # ------------------------------------------------------------------ tenant limits
+
+    def _limits_table(self) -> sql.Composed:
+        return sql.SQL("{}.{}").format(
+            sql.Identifier(self.schema), sql.Identifier("tenant_event_limits")
+        )
+
+    async def set_tenant_limit(self, tenant_id: str, max_events: int) -> dict[str, Any]:
+        """Upsert a positive per-tenant event cap.
+
+        A cap below the tenant's current usage is rejected. The same per-tenant advisory
+        lock used by the insert trigger is taken first, so an in-flight write and this
+        adjustment are serialised and can never jointly overshoot the new cap.
+        """
+        async with self.pool.connection() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(%s, (hashtextextended(%s, 0) %% 2147483648)::int)",
+                    (QUOTA_LOCK_NAMESPACE, tenant_id),
+                )
+                cur = await conn.execute(
+                    sql.SQL("SELECT count(*) AS used FROM {table} WHERE tenant_id = %s").format(
+                        table=self.qualified_table()
+                    ),
+                    (tenant_id,),
+                )
+                used = (await cur.fetchone())["used"]
+                if max_events < used:
+                    raise LimitBelowUsageError(
+                        f"limit {max_events} is below current usage {used} for tenant {tenant_id!r}"
+                    )
+                cur = await conn.execute(
+                    sql.SQL(
+                        """
+                        INSERT INTO {limits_table} (tenant_id, max_events, created_at, updated_at)
+                        VALUES (%s, %s, now(), now())
+                        ON CONFLICT (tenant_id) DO UPDATE
+                            SET max_events = EXCLUDED.max_events, updated_at = now()
+                        RETURNING tenant_id, max_events, created_at, updated_at
+                        """
+                    ).format(limits_table=self._limits_table()),
+                    (tenant_id, max_events),
+                )
+                row = await cur.fetchone()
+                return {
+                    "tenant_id": row["tenant_id"],
+                    "max_events": row["max_events"],
+                    "used": used,
+                    "updated_at": row["updated_at"],
+                }
+
+    async def get_tenant_limit(self, tenant_id: str) -> dict[str, Any]:
+        """Return the cap (or NULL when unlimited) together with the current usage."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                sql.SQL(
+                    """
+                    SELECT e.tenant_id,
+                           l.max_events,
+                           count(e.id) AS used
+                      FROM (SELECT %s::text AS tenant_id) AS asked
+                      LEFT JOIN {table} e ON e.tenant_id = asked.tenant_id
+                      LEFT JOIN {limits_table} l ON l.tenant_id = asked.tenant_id
+                     GROUP BY e.tenant_id, l.max_events
+                    """
+                ).format(table=self.qualified_table(), limits_table=self._limits_table()),
+                (tenant_id,),
+            )
+            row = await cur.fetchone()
+        used = row["used"] if row and row["used"] is not None else 0
+        max_events = row["max_events"] if row else None
+        return {
+            "tenant_id": tenant_id,
+            "max_events": max_events,
+            "used": used,
+            "remaining": None if max_events is None else max_events - used,
+        }
+
+    async def list_tenant_limits(self) -> list[dict[str, Any]]:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                sql.SQL(
+                    """
+                    SELECT l.tenant_id,
+                           l.max_events,
+                           l.updated_at,
+                           (SELECT count(*) FROM {table} e WHERE e.tenant_id = l.tenant_id) AS used
+                      FROM {limits_table} l
+                     ORDER BY l.tenant_id
+                    """
+                ).format(table=self.qualified_table(), limits_table=self._limits_table())
+            )
+            rows = await cur.fetchall()
+        return [
+            {
+                "tenant_id": r["tenant_id"],
+                "max_events": r["max_events"],
+                "used": r["used"],
+                "remaining": r["max_events"] - r["used"],
+                "updated_at": r["updated_at"],
+            }
+            for r in rows
+        ]
+
+    async def delete_tenant_limit(self, tenant_id: str) -> bool:
+        """Remove the cap; the tenant goes back to unlimited writes."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                sql.SQL("DELETE FROM {limits_table} WHERE tenant_id = %s").format(
+                    limits_table=self._limits_table()
+                ),
+                (tenant_id,),
+            )
+            return cur.rowcount > 0
 
     # ------------------------------------------------------------------ index introspection
 

@@ -18,6 +18,12 @@ also reachable from there.
 curl -X POST localhost:8000/events -H 'content-type: application/json' \
   -d '{"tenant_id":"acme","event_type":"login","payload":{"ip":"10.0.0.1"}}'
 
+# cap one tenant at 1000 events, then inspect its usage
+curl -X PUT localhost:8000/tenant-limits/acme -H 'content-type: application/json' \
+  -d '{"max_events":1000}'
+curl localhost:8000/tenant-limits/acme
+# -> {"tenant_id":"acme","max_events":1000,"used":1,"remaining":999,...}
+
 # request a tenant_id + occurred_at index
 curl -X POST localhost:8000/index-tasks -H 'content-type: application/json' \
   -d '{"operation_key":"tenant-index-2026-11-18","mode":"tenant_time"}'
@@ -33,9 +39,13 @@ curl 'localhost:8000/events?tenant_id=acme&since=2026-11-01T00:00:00Z'
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `POST` | `/events` | Append one event (`tenant_id`, `event_type`, optional `occurred_at`, `payload`). |
-| `POST` | `/events/batch` | Append up to 1000 events in one transaction. |
+| `POST` | `/events` | Append one event (`tenant_id`, `event_type`, optional `occurred_at`, `payload`). `409` when the tenant is at its limit. |
+| `POST` | `/events/batch` | Append up to 1000 events in one transaction. If any tenant would exceed its limit the whole batch is rolled back (`409`). |
 | `GET` | `/events` | Query by `tenant_id`, `event_type`, `since`, `until`; `limit`/`offset`. |
+| `PUT` | `/tenant-limits/{tenant_id}` | Set/replace the positive event-count limit (`{"max_events": 1000}`). `409` if the value is below the current usage. |
+| `GET` | `/tenant-limits/{tenant_id}` | Show the cap (`null` when unlimited) with `used` and `remaining`. |
+| `GET` | `/tenant-limits` | List every configured limit with its current usage. |
+| `DELETE` | `/tenant-limits/{tenant_id}` | Remove the cap; the tenant goes back to unlimited writes. |
 | `POST` | `/index-tasks` | Request an index. `mode` is `tenant_time` or `event_type_time`. `202` = new task, `200` = reused, `409` = key reused with another mode. |
 | `GET` | `/index-tasks/{id}` | Task status plus the live catalog state of its index. |
 | `GET` | `/index-tasks` | Recent tasks, or `?operation_key=` lookup. |
@@ -52,6 +62,29 @@ curl 'localhost:8000/events?tenant_id=acme&since=2026-11-01T00:00:00Z'
 | `event_type_time` | `(event_type, occurred_at)` | `audit_events_event_type_occurred_at_idx` |
 
 ## Behaviour guarantees
+
+**Per-tenant event quotas.** Limits live in a `tenant_event_limits` table and are
+enforced by PostgreSQL triggers, not by application code, so every write path obeys
+them: the single and batch APIs, plain `INSERT` SQL, `INSERT ... SELECT` and `COPY`.
+
+* `PUT /tenant-limits/{tenant}` sets a **positive integer** cap (validated, so `0` and
+  negatives get `422`). Lowering a cap below the tenant's current event count is refused
+  with `409`; raising it or removing it (`DELETE`) is always allowed.
+* A tenant with no limit row writes as before; limits on one tenant never affect another.
+* Enforcement is a statement-level `AFTER INSERT` trigger that checks each tenant
+  touched by the statement against `count(*)`. A violation raises and aborts the
+  statement; inside a transaction the **whole transaction** is undone, so a cross-tenant
+  batch where either side would overshoot is rolled back wholesale and a rolled-back
+  write consumes no quota.
+* Deleting events with ordinary SQL frees quota immediately, because usage is always the
+  live row count rather than a maintained counter.
+* A `BEFORE UPDATE` row trigger forbids changing an event's `tenant_id`; other columns
+  remain editable.
+* Concurrency: each write first takes transaction-scoped advisory locks for every tenant
+  it touches, in one globally sorted order; the limit-setting endpoint takes the same
+  per-tenant lock. Concurrent writes and quota adjustments are therefore serialised per
+  tenant and can never jointly overshoot a cap, while different tenants and deadlock-free
+  multi-tenant batches keep running in parallel.
 
 **Idempotency.** Partial unique indexes on `index_tasks` allow at most one *active*
 (`queued`/`running`) task per `operation_key` and per `index_name`:
